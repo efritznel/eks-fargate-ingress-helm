@@ -1,0 +1,146 @@
+Problem that can happen if you deploy your "Control Plane" and "Worker Node" using EC2 in AWS or on-prem using Kops or Kubeadm
+	- Master node goes down
+	- Certificate expired 
+	- API server is down
+	- ETCD crashed 
+	- Scheduler is not working
+	
+Traffic
+User → Load Balancer (Ingress Controller) → Ingress rules → Service (ClusterIP) → Pod (container)
+
+User
+ ↓
+Internet / DNS
+ ↓
+AWS ALB / NLB
+ ↓
+Ingress Controller (Pod)
+ ↓
+Ingress Rules
+ ↓
+Service (ClusterIP)
+ ↓
+Pod (Container)
+
+
+Step-by-step deployment
+# Create / delete EKS cluster
+eksctl create cluster --name demo-cluster --region us-east-1 --fargate
+eksctl delete cluster --name demo-cluster --region us-east-1
+
+NB. OIDC is the Identity provider to integrate IAM to your cluster
+
+Update kubeconfig
+aws eks update-kubeconfig --name demo-cluster --region us-east-1
+
+Create Fargate profile (using Git instead of Powershell)
+eksctl create fargateprofile \
+    --cluster demo-cluster \
+    --region us-east-1 \
+    --name alb-sample-app \
+    --namespace game-2048
+	
+Deploy the from this URL - it contains all yml files we need like (deployment, service, namespace, and Ingress)
+kubectl apply -f https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/v2.5.4/docs/examples/2048/2048_full.yaml
+
+Get the pods in the name space
+
+$ kubectl get pods -n game-2048
+NAME                              READY   STATUS    RESTARTS   AGE
+deployment-2048-bdbddc878-5hnfl   1/1     Running   0          61s
+deployment-2048-bdbddc878-f57td   1/1     Running   0          61s
+deployment-2048-bdbddc878-h4pbx   1/1     Running   0          61s
+deployment-2048-bdbddc878-kxfhn   1/1     Running   0          61s
+deployment-2048-bdbddc878-p2zw5   1/1     Running   0          61s
+
+Get the service in the name space
+
+$ kubectl get svc -n game-2048
+NAME           TYPE       CLUSTER-IP     EXTERNAL-IP   PORT(S)        AGE
+service-2048   NodePort   10.100.92.18   <none>        80:30422/TCP   3m13s
+
+There is no external IP so we need to create the Ingress controller the type ALB
+
+get the ingress in the name space
+$ kubectl get ingress -n game-2048
+NAME           CLASS   HOSTS   ADDRESS   PORTS   AGE
+ingress-2048   alb     *                 80      5m14s
+
+
+Need to create the Ingress controller
+Ingress controller will read the - ingress-2048 then create the - load balancer with listener and target group
+
+NB. the ingress controller needs to be able to connect aws services, so we're gonna need the IAM OIDC provider.
+
+NB. Ingress Controller is a kubernets Pod. ALB cobtroller - Pod - Access to AWS services such as ALB
+
+Configure OIDC connecctor
+eksctl utils associate-iam-oidc-provider --cluster demo-cluster --approve
+
+Create Ingress controller
+
+# How to setup alb add on
+
+Download IAM policy
+
+```
+curl -O https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/v2.11.0/docs/install/iam_policy.json
+```
+
+Create IAM Policy
+
+```
+aws iam create-policy --policy-name AWSLoadBalancerControllerIAMPolicy --policy-document file://iam_policy.json
+```
+
+Create IAM Role
+
+```
+eksctl create iamserviceaccount \
+  --cluster=demo-cluster \
+  --namespace=kube-system \
+  --name=aws-load-balancer-controller \
+  --role-name AmazonEKSLoadBalancerControllerRole \
+  --attach-policy-arn=arn:aws:iam::153435306748:policy/AWSLoadBalancerControllerIAMPolicy \
+  --approve
+```
+
+## Deploy ALB controller
+
+Add helm repo
+
+```
+helm repo add eks https://aws.github.io/eks-charts
+```
+
+Update the repo
+
+```
+helm repo update eks
+```
+
+Install
+
+```
+helm install aws-load-balancer-controller eks/aws-load-balancer-controller -n kube-system \
+  --set clusterName=demo-cluster \
+  --set serviceAccount.create=false \
+  --set serviceAccount.name=aws-load-balancer-controller \
+  --set region=us-east-1 \
+  --set vpcId=vpc-0479fbf4cff368975
+```
+
+Verify that the deployments are running.
+
+```
+kubectl get deployment -n kube-system aws-load-balancer-controller
+```
+```
+kubectl get pods -n kube-system
+```
+
+Get the ALB name: 
+
+$ kubectl get ingress -n game-2048
+NAME           CLASS   HOSTS   ADDRESS                                                                   PORTS   AGE
+ingress-2048   alb     *       k8s-game2048-ingress2-bcac0b5b37-1824137618.us-east-1.elb.amazonaws.com   80      27m
